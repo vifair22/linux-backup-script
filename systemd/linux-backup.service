@@ -1,0 +1,17 @@
+[Unit]
+Description=Linux backup job
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+EnvironmentFile=-/etc/linux-backup/linux-backup.env
+ExecStart=/opt/linux-backup/.venv/bin/linux-backup run --config /etc/linux-backup/config.toml
+
+[Install]
+WantedBy=multi-user.target

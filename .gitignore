@@ -1,0 +1,4 @@
+__pycache__
+.venv
+linux_backup.egg-info
+config.toml

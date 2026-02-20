@@ -1,0 +1,67 @@
+# ------------------------------
+# What to back up
+# ------------------------------
+[include]
+dirs = [
+  "/home/vifair",
+  "/etc",
+]
+files = [
+  "/boot/grub/grub.cfg",
+]
+
+[exclude]
+dirs = [
+  "/home/vifair/steam",
+  "/etc/ssl/private",
+]
+files = []
+
+# ------------------------------
+# Extra generated files
+# ------------------------------
+[extras]
+enabled = true
+folder = "linux-backup-extras"
+commands = [
+  "emerge --info > emerge-info.txt",
+  "qlist -Iv > installed-packages.txt",
+]
+# Optional; defaults to <backup.destination_dir>/.extras-work
+# work_dir = "/var/lib/linux-backup/extras"
+
+# ------------------------------
+# Archive settings
+# ------------------------------
+[backup]
+destination_dir = "/var/backups/linux"
+name = "workstation"
+retain_count = 14
+
+# ------------------------------
+# Git snapshot settings
+# ------------------------------
+[git]
+enabled = true
+# Optional; when omitted or empty, snapshots are local-only (no push)
+repo_url = "git@github.com:example/system-text-backups.git"
+remote_name = "origin"
+branch = "main"
+max_file_size_bytes = 5242880
+
+committer_name = "linux-backup"
+committer_email = "linux-backup@localhost"
+
+# Auth controls:
+# - "none": use standard git auth behavior
+# - "ssh_command": force a specific SSH command/key
+# - "https_token": authenticate to https remotes with token
+auth_type = "none"
+ssh_command = ""
+https_username = "x-access-token"
+https_token_env = "GIT_BACKUP_TOKEN"
+# Optional inline token (e.g. glpat-...); keep config file chmod 600
+https_token = ""
+
+# Optional; defaults to <backup.destination_dir>/.git-snapshot-repo
+# repo_local_path = "/var/lib/linux-backup/git-snapshot"
