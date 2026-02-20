@@ -21,30 +21,62 @@ pip install -e .
 ## Usage
 
 ```bash
-linux-backup validate-config --config /path/to/config.toml
-linux-backup list-scope --config /path/to/config.toml
-sudo linux-backup run --dry-run --config /path/to/config.toml
-sudo linux-backup run --config /path/to/config.toml
+linux-backup validate-config
+linux-backup list-scope
+linux-backup list-scope --scope archive
+linux-backup list-scope --scope git
+linux-backup list-scope --scope both
+sudo linux-backup run --dry-run
+sudo linux-backup run --dry-run --dry-run-precise
+sudo linux-backup run
+sudo linux-backup install-sbin
+sudo linux-backup uninstall-sbin
+sudo linux-backup install-systemd
+sudo linux-backup uninstall-systemd
 ```
+
+By default the CLI reads config from `/etc/linux-backup/config.toml`.
+Use `--config /path/to/config.toml` to override.
+If the config file does not exist, the CLI creates a template file automatically and exits.
+`list-scope` defaults to grouped output (`both`, `archive-only`, `git-only`).
+
+To make `sudo linux-backup ...` work without full paths, run:
+
+```bash
+sudo linux-backup install-sbin
+sudo linux-backup uninstall-sbin
+```
+
+This installs a wrapper at `/usr/local/sbin/linux-backup` pointing to your current executable.
 
 ## Systemd templates
 
-Template units are provided in `systemd/linux-backup.service` and `systemd/linux-backup.timer`.
+Install and manage systemd integration directly from the CLI:
+
+```bash
+sudo linux-backup install-systemd
+sudo linux-backup uninstall-systemd
+```
+
+`install-systemd` prompts for schedule:
+
+- Daily -> time of day (`HH:MM`)
+- Weekly -> weekday (`1-7`) then time of day (`HH:MM`)
+- Custom -> raw `OnCalendar` string
+
+It auto-detects the current Python/venv path and writes:
+
+- `/etc/systemd/system/linux-backup.service`
+- `/etc/systemd/system/linux-backup.timer`
 
 - Timer schedule: daily at `03:00` (`OnCalendar=*-*-* 03:00:00`)
 - Missed runs: enabled (`Persistent=true`), so a missed run triggers once on next boot/start
 - No multi-catchup flood: systemd does not run one job per missed day for this timer
 
-Suggested install:
+Optional non-interactive install:
 
 ```bash
-sudo install -d -m 700 /etc/linux-backup
-sudo install -m 600 /path/to/your/config.toml /etc/linux-backup/config.toml
-sudo install -m 600 systemd/linux-backup.env.example /etc/linux-backup/linux-backup.env
-sudo install -m 644 systemd/linux-backup.service /etc/systemd/system/linux-backup.service
-sudo install -m 644 systemd/linux-backup.timer /etc/systemd/system/linux-backup.timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now linux-backup.timer
+sudo linux-backup install-systemd --on-calendar "*-*-* 03:00:00"
 ```
 
 ## Config notes
@@ -58,7 +90,12 @@ sudo systemctl enable --now linux-backup.timer
 - `git.repo_url` is optional; if empty, git snapshots are kept in the local snapshot repo without pushing.
 - `git.committer_name` and `git.committer_email` are applied to the local snapshot repo on every run.
 - If `git.repo_url` is set, the tool enforces `git.remote_name` URL each run and pushes with upstream tracking.
+- `git_include`/`git_exclude` are explicit; if `git_include` resolves empty, git snapshot is skipped.
 - `git.auth_type` supports `none`, `ssh_command`, and `https_token` (token read from `git.https_token_env`).
 - For `https_token` auth, you can set token either in `git.https_token` (inline) or via env var named by `git.https_token_env`.
+- Git text/binary filtering uses a fast Git-compatible heuristic (NUL-byte check in first 8000 bytes).
+- Snapshot copy is incremental: unchanged files are not recopied between runs.
+- Scope resolution uses on-disk directory metadata cache between runs to avoid full rescans of unchanged trees.
+- Archive creation streams resolved paths directly (no full in-memory archive path materialization).
 - `extras.commands` runs shell commands in an isolated temp directory and captures produced files.
 - Captured extras are written into archive/git under `extras.folder/<backup.name>/...`.

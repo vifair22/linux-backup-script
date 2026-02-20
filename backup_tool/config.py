@@ -53,6 +53,8 @@ class ExtrasSettings:
 class BackupConfig:
     include: IncludeExclude
     exclude: IncludeExclude
+    git_include: IncludeExclude
+    git_exclude: IncludeExclude
     backup: BackupSettings
     git: GitSettings
     extras: ExtrasSettings
@@ -83,6 +85,8 @@ def load_config(path: Path) -> BackupConfig:
     exclude_raw = raw.get("exclude", {})
     backup_raw = raw.get("backup", {})
     git_raw = raw.get("git", {})
+    git_include_raw = raw.get("git_include", {})
+    git_exclude_raw = raw.get("git_exclude", {})
     extras_raw = raw.get("extras", {})
 
     if not isinstance(include_raw, dict):
@@ -93,6 +97,10 @@ def load_config(path: Path) -> BackupConfig:
         raise ValueError("[backup] must be a table")
     if not isinstance(git_raw, dict):
         raise ValueError("[git] must be a table")
+    if not isinstance(git_include_raw, dict):
+        raise ValueError("[git_include] must be a table")
+    if not isinstance(git_exclude_raw, dict):
+        raise ValueError("[git_exclude] must be a table")
     if not isinstance(extras_raw, dict):
         raise ValueError("[extras] must be a table")
 
@@ -107,6 +115,15 @@ def load_config(path: Path) -> BackupConfig:
 
     if not include.dirs and not include.files:
         raise ValueError("At least one include path must be configured")
+
+    git_include = IncludeExclude(
+        dirs=_read_paths(git_include_raw, "dirs", "git_include.dirs"),
+        files=_read_paths(git_include_raw, "files", "git_include.files"),
+    )
+    git_exclude = IncludeExclude(
+        dirs=_read_paths(git_exclude_raw, "dirs", "git_exclude.dirs"),
+        files=_read_paths(git_exclude_raw, "files", "git_exclude.files"),
+    )
 
     destination = _normalize_abs_path(
         backup_raw.get("destination_dir", ""),
@@ -224,4 +241,12 @@ def load_config(path: Path) -> BackupConfig:
         work_dir=extras_work_dir,
     )
 
-    return BackupConfig(include=include, exclude=exclude, backup=backup, git=git, extras=extras)
+    return BackupConfig(
+        include=include,
+        exclude=exclude,
+        git_include=git_include,
+        git_exclude=git_exclude,
+        backup=backup,
+        git=git,
+        extras=extras,
+    )

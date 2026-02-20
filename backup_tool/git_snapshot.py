@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import shutil
 import stat
@@ -10,6 +11,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from backup_tool.config import GitSettings
+
+
+GIT_BINARY_CHECK_BYTES = 8000
+LOGGER = logging.getLogger("linux-backup")
 
 
 class GitSnapshotError(RuntimeError):
@@ -33,6 +38,15 @@ class GitSnapshotPlan:
     included_files: int
     skipped_large_files: int
     skipped_binary_files: int
+
+
+@dataclass(frozen=True)
+class GitSnapshotEstimate:
+    considered_files: int
+    included_files: int
+    skipped_large_files: int
+    skipped_binary_files: int
+    included_bytes: int
 
 
 def _run_git(
@@ -110,6 +124,21 @@ def _remote_branch_exists(remote_name: str, branch: str, repo_path: Path, git_en
     return check.returncode == 0
 
 
+def _local_branch_exists(
+    branch: str,
+    repo_path: Path,
+    git_env: dict[str, str],
+    git_configs: list[tuple[str, str]],
+) -> bool:
+    check = _run_git(
+        ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        repo_path=repo_path,
+        env=git_env,
+        git_configs=git_configs,
+    )
+    return check.returncode == 0
+
+
 def _set_upstream_if_available(
     remote_name: str,
     branch: str,
@@ -177,6 +206,15 @@ def _ensure_repo(git_settings: GitSettings, repo_path: Path) -> tuple[Path, dict
                 git_configs=git_configs,
             )
             if checkout.returncode != 0:
+                branch_exists_local = _local_branch_exists(
+                    git_settings.branch,
+                    repo_path,
+                    git_env,
+                    git_configs,
+                )
+                if branch_exists_local:
+                    raise GitSnapshotError(checkout.stderr.strip() or "git checkout failed")
+
                 if _remote_branch_exists(git_settings.remote_name, git_settings.branch, repo_path, git_env):
                     create_branch = _run_git(
                         ["checkout", "-b", git_settings.branch, f"{git_settings.remote_name}/{git_settings.branch}"],
@@ -219,6 +257,15 @@ def _ensure_repo(git_settings: GitSettings, repo_path: Path) -> tuple[Path, dict
                 git_configs=git_configs,
             )
             if checkout.returncode != 0:
+                branch_exists_local = _local_branch_exists(
+                    git_settings.branch,
+                    repo_path,
+                    git_env,
+                    git_configs,
+                )
+                if branch_exists_local:
+                    raise GitSnapshotError(checkout.stderr.strip() or "git checkout failed")
+
                 create_branch = _run_git(
                     ["checkout", "-b", git_settings.branch],
                     repo_path=repo_path,
@@ -255,15 +302,17 @@ def _ensure_repo(git_settings: GitSettings, repo_path: Path) -> tuple[Path, dict
 
 
 def _is_diffable_text(path: Path) -> bool:
-    probe = _run_git(["diff", "--no-index", "--numstat", "--", "/dev/null", str(path)])
-    if probe.returncode not in (0, 1):
-        raise GitSnapshotError(probe.stderr.strip() or f"git diff probe failed for {path}")
+    try:
+        with path.open("rb") as handle:
+            sample = handle.read(GIT_BINARY_CHECK_BYTES)
+    except OSError as exc:
+        LOGGER.warning("Skipping file in git snapshot due to read error: %s (%s)", path, exc)
+        return False
+    return b"\x00" not in sample
 
-    output = probe.stdout.strip()
-    if not output:
-        return True
-    first_line = output.splitlines()[0]
-    return not first_line.startswith("-\t-\t")
+
+def _contains_git_dir(path: Path) -> bool:
+    return ".git" in path.parts
 
 
 def _copy_snapshot(desired: dict[Path, Path], repo_path: Path) -> None:
@@ -292,7 +341,56 @@ def _copy_snapshot(desired: dict[Path, Path], repo_path: Path) -> None:
     for rel_path, source_path in desired.items():
         destination = repo_path / rel_path
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_path, destination)
+        if destination.exists() and destination.is_file():
+            try:
+                src_stat = source_path.stat()
+                dst_stat = destination.stat()
+            except OSError as exc:
+                LOGGER.warning("Skipping file in git snapshot due to stat error: %s (%s)", source_path, exc)
+                continue
+            if src_stat.st_size == dst_stat.st_size and src_stat.st_mtime_ns == dst_stat.st_mtime_ns:
+                continue
+        elif destination.exists():
+            destination.unlink()
+        try:
+            shutil.copy2(source_path, destination)
+        except OSError as exc:
+            LOGGER.warning("Skipping file in git snapshot due to copy error: %s (%s)", source_path, exc)
+
+
+def _remove_gitlink_entries(
+    repo_path: Path,
+    git_env: dict[str, str],
+    git_configs: list[tuple[str, str]],
+) -> None:
+    tracked = _run_git(["ls-files", "-s"], repo_path=repo_path, env=git_env, git_configs=git_configs)
+    if tracked.returncode != 0:
+        raise GitSnapshotError(tracked.stderr.strip() or "git ls-files failed")
+
+    gitlinks: list[str] = []
+    for line in tracked.stdout.splitlines():
+        if not line:
+            continue
+        meta, _, path = line.partition("\t")
+        mode = meta.split()[0]
+        if mode == "160000" and path:
+            gitlinks.append(path)
+
+    for gitlink_path in gitlinks:
+        rm_cached = _run_git(
+            ["rm", "--cached", "-r", "--", gitlink_path],
+            repo_path=repo_path,
+            env=git_env,
+            git_configs=git_configs,
+        )
+        if rm_cached.returncode != 0:
+            raise GitSnapshotError(rm_cached.stderr.strip() or f"git rm --cached failed for {gitlink_path}")
+
+        fs_path = repo_path / gitlink_path
+        if fs_path.is_symlink() or fs_path.is_file():
+            fs_path.unlink(missing_ok=True)
+        elif fs_path.is_dir():
+            shutil.rmtree(fs_path, ignore_errors=True)
 
 
 def run_git_snapshot(
@@ -309,36 +407,19 @@ def run_git_snapshot(
     repo_path = git_settings.repo_local_path or (default_repo_path_parent / ".git-snapshot-repo")
     repo_path, git_env, git_configs = _ensure_repo(git_settings, repo_path)
 
-    considered_files = 0
-    included_files = 0
-    skipped_large_files = 0
-    skipped_binary_files = 0
-    desired: dict[Path, Path] = {}
-
-    plan = analyze_git_candidates(candidate_paths, git_settings.max_file_size_bytes)
+    desired, plan = _select_diffable_files(candidate_paths, git_settings.max_file_size_bytes)
     considered_files = plan.considered_files
     included_files = plan.included_files
     skipped_large_files = plan.skipped_large_files
     skipped_binary_files = plan.skipped_binary_files
-
-    for path in candidate_paths:
-        if not path.exists():
-            continue
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if st.st_size > git_settings.max_file_size_bytes:
-            continue
-        if not _is_diffable_text(path):
-            continue
-        rel_path = Path(str(path).lstrip("/"))
-        desired[rel_path] = path
 
     if extra_files:
         for source, target_rel in extra_files.items():
             desired[target_rel] = source
 
     _copy_snapshot(desired, repo_path)
+
+    _remove_gitlink_entries(repo_path, git_env, git_configs)
 
     add = _run_git(["add", "-A"], repo_path=repo_path, env=git_env, git_configs=git_configs)
     if add.returncode != 0:
@@ -408,16 +489,71 @@ def run_git_snapshot(
 
 
 def analyze_git_candidates(candidate_paths: tuple[Path, ...], max_file_size_bytes: int) -> GitSnapshotPlan:
+    _, plan = _select_diffable_files(candidate_paths, max_file_size_bytes)
+    return plan
+
+
+def estimate_git_snapshot(candidate_paths: tuple[Path, ...], max_file_size_bytes: int) -> GitSnapshotEstimate:
     considered_files = 0
     included_files = 0
     skipped_large_files = 0
     skipped_binary_files = 0
+    included_bytes = 0
 
     for path in candidate_paths:
         if not path.exists():
             continue
-        st = os.lstat(path)
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            LOGGER.warning("Skipping file in git snapshot estimate due to stat error: %s (%s)", path, exc)
+            continue
         if not stat.S_ISREG(st.st_mode):
+            continue
+        if _contains_git_dir(path):
+            continue
+
+        considered_files += 1
+        if st.st_size > max_file_size_bytes:
+            skipped_large_files += 1
+            continue
+        if not _is_diffable_text(path):
+            skipped_binary_files += 1
+            continue
+
+        included_files += 1
+        included_bytes += st.st_size
+
+    return GitSnapshotEstimate(
+        considered_files=considered_files,
+        included_files=included_files,
+        skipped_large_files=skipped_large_files,
+        skipped_binary_files=skipped_binary_files,
+        included_bytes=included_bytes,
+    )
+
+
+def _select_diffable_files(
+    candidate_paths: tuple[Path, ...],
+    max_file_size_bytes: int,
+) -> tuple[dict[Path, Path], GitSnapshotPlan]:
+    considered_files = 0
+    included_files = 0
+    skipped_large_files = 0
+    skipped_binary_files = 0
+    desired: dict[Path, Path] = {}
+
+    for path in candidate_paths:
+        if not path.exists():
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            LOGGER.warning("Skipping file in git snapshot due to stat error: %s (%s)", path, exc)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if _contains_git_dir(path):
             continue
 
         considered_files += 1
@@ -431,10 +567,15 @@ def analyze_git_candidates(candidate_paths: tuple[Path, ...], max_file_size_byte
             continue
 
         included_files += 1
+        rel_path = Path(str(path).lstrip("/"))
+        desired[rel_path] = path
 
-    return GitSnapshotPlan(
-        considered_files=considered_files,
-        included_files=included_files,
-        skipped_large_files=skipped_large_files,
-        skipped_binary_files=skipped_binary_files,
+    return (
+        desired,
+        GitSnapshotPlan(
+            considered_files=considered_files,
+            included_files=included_files,
+            skipped_large_files=skipped_large_files,
+            skipped_binary_files=skipped_binary_files,
+        ),
     )

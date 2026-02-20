@@ -17,6 +17,21 @@ dirs = [
 ]
 files = []
 
+# Explicit scope for git text snapshots.
+# If empty, git snapshot step is skipped.
+[git_include]
+dirs = [
+  "/etc",
+  "/var/lib/portage",
+]
+files = []
+
+[git_exclude]
+dirs = [
+  "/etc/ssl",
+]
+files = []
+
 # ------------------------------
 # Extra generated files
 # ------------------------------
