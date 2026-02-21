@@ -23,6 +23,7 @@ from backup_tool.retention import prune_backups, select_backups_for_deletion
 from backup_tool.systemd_integration import (
     install_systemd_integration,
     prompt_on_calendar,
+    prompt_wake_system,
     resolve_cli_executable,
     uninstall_systemd_integration,
 )
@@ -241,16 +242,25 @@ def cmd_list_scope(args: argparse.Namespace) -> int:
 
 def cmd_install_systemd(args: argparse.Namespace) -> int:
     _require_root()
+    if args.wake_system and args.no_wake_system:
+        raise ValueError("Use only one of --wake-system or --no-wake-system")
     config_path = Path(args.config)
     if not config_path.exists():
         _create_template_config(config_path)
         print(f"Created template config at {config_path}")
 
     on_calendar = args.on_calendar or prompt_on_calendar()
-    service_path, timer_path = install_systemd_integration(config_path, on_calendar)
+    wake_system = args.wake_system
+    if not args.no_prompt_wake and not args.wake_system and not args.no_wake_system:
+        wake_system = prompt_wake_system()
+    if args.no_wake_system:
+        wake_system = False
+
+    service_path, timer_path = install_systemd_integration(config_path, on_calendar, wake_system)
     print(f"Installed service: {service_path}")
     print(f"Installed timer: {timer_path}")
     print(f"Schedule: {on_calendar}")
+    print(f"WakeSystem: {'enabled' if wake_system else 'disabled'}")
     print("Timer enabled and started")
     return 0
 
@@ -598,6 +608,21 @@ def build_parser() -> argparse.ArgumentParser:
     install_systemd_parser.add_argument(
         "--on-calendar",
         help="Optional raw systemd OnCalendar value (if omitted, interactive prompt is used)",
+    )
+    install_systemd_parser.add_argument(
+        "--wake-system",
+        action="store_true",
+        help="Set WakeSystem=true in timer",
+    )
+    install_systemd_parser.add_argument(
+        "--no-wake-system",
+        action="store_true",
+        help="Set WakeSystem=false in timer",
+    )
+    install_systemd_parser.add_argument(
+        "--no-prompt-wake",
+        action="store_true",
+        help="Do not ask interactively about WakeSystem (default false unless --wake-system)",
     )
     install_systemd_parser.set_defaults(func=cmd_install_systemd)
 

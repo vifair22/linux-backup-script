@@ -64,10 +64,14 @@ sudo linux-backup uninstall-systemd
 - Weekly -> weekday (`1-7`) then time of day (`HH:MM`)
 - Custom -> raw `OnCalendar` string
 
+It also prompts whether to enable `WakeSystem=true` so the timer can wake the system for backups.
+
 It auto-detects the current Python/venv path and writes:
 
 - `/etc/systemd/system/linux-backup.service`
 - `/etc/systemd/system/linux-backup.timer`
+
+The generated service uses `systemd-inhibit` (when available) to block sleep while a backup is running, and falls back to running normally if inhibition is temporarily unavailable.
 
 - Timer schedule: daily at `03:00` (`OnCalendar=*-*-* 03:00:00`)
 - Missed runs: enabled (`Persistent=true`), so a missed run triggers once on next boot/start
@@ -77,6 +81,7 @@ Optional non-interactive install:
 
 ```bash
 sudo linux-backup install-systemd --on-calendar "*-*-* 03:00:00"
+sudo linux-backup install-systemd --on-calendar "*-*-* 03:00:00" --wake-system --no-prompt-wake
 ```
 
 ## Config notes

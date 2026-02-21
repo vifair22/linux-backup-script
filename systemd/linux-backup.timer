@@ -4,7 +4,6 @@ Description=Run linux-backup daily
 [Timer]
 OnCalendar=*-*-* 03:00:00
 Persistent=true
-RandomizedDelaySec=10m
 AccuracySec=1m
 Unit=linux-backup.service
 

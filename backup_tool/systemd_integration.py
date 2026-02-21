@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -102,10 +103,28 @@ def _service_content(config_path: Path) -> str:
     cli_exec = resolve_cli_executable()
 
     if cli_exec and cli_exec.exists():
-        exec_start = f"{cli_exec} run --config {config_path}"
+        base_cmd = [str(cli_exec), "run", "--config", str(config_path)]
     else:
         python_exec = Path(sys.executable).resolve()
-        exec_start = f"{python_exec} -m backup_tool.cli run --config {config_path}"
+        base_cmd = [str(python_exec), "-m", "backup_tool.cli", "run", "--config", str(config_path)]
+
+    base_exec = shlex.join(base_cmd)
+
+    inhibit_exec = shutil.which("systemd-inhibit")
+    if inhibit_exec:
+        inhibit_cmd = shlex.join(
+            [
+                inhibit_exec,
+                "--what=sleep",
+                "--mode=block",
+                "--why=linux-backup-active",
+                *base_cmd,
+            ]
+        )
+        fallback_cmd = f"{inhibit_cmd} || {base_exec}"
+        exec_start = shlex.join(["/bin/sh", "-c", fallback_cmd])
+    else:
+        exec_start = base_exec
 
     return (
         "[Unit]\n"
@@ -126,14 +145,15 @@ def _service_content(config_path: Path) -> str:
     )
 
 
-def _timer_content(on_calendar: str) -> str:
+def _timer_content(on_calendar: str, wake_system: bool) -> str:
+    wake_line = "WakeSystem=true\n" if wake_system else ""
     return (
         "[Unit]\n"
         "Description=Run linux-backup by schedule\n\n"
         "[Timer]\n"
         f"OnCalendar={on_calendar}\n"
         "Persistent=true\n"
-        "RandomizedDelaySec=10m\n"
+        f"{wake_line}"
         "AccuracySec=1m\n"
         "Unit=linux-backup.service\n\n"
         "[Install]\n"
@@ -141,13 +161,13 @@ def _timer_content(on_calendar: str) -> str:
     )
 
 
-def install_systemd_integration(config_path: Path, on_calendar: str) -> tuple[Path, Path]:
+def install_systemd_integration(config_path: Path, on_calendar: str, wake_system: bool) -> tuple[Path, Path]:
     SYSTEMD_DIR.mkdir(parents=True, exist_ok=True)
     service_path = SYSTEMD_DIR / SERVICE_NAME
     timer_path = SYSTEMD_DIR / TIMER_NAME
 
     service_path.write_text(_service_content(config_path), encoding="utf-8")
-    timer_path.write_text(_timer_content(on_calendar), encoding="utf-8")
+    timer_path.write_text(_timer_content(on_calendar, wake_system), encoding="utf-8")
 
     service_path.chmod(0o644)
     timer_path.chmod(0o644)
@@ -155,6 +175,16 @@ def install_systemd_integration(config_path: Path, on_calendar: str) -> tuple[Pa
     _run_systemctl(["daemon-reload"])
     _run_systemctl(["enable", "--now", TIMER_NAME])
     return service_path, timer_path
+
+
+def prompt_wake_system() -> bool:
+    while True:
+        value = input("Enable wake from sleep/hibernate for timer? [y/N]: ").strip().lower()
+        if value in {"", "n", "no"}:
+            return False
+        if value in {"y", "yes"}:
+            return True
+        print("Please enter y or n.")
 
 
 def uninstall_systemd_integration() -> tuple[Path, Path]:
