@@ -313,6 +313,50 @@ def cmd_uninstall_sbin(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_bash_completion(program_name: str) -> str:
+    try:
+        import argcomplete  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("Bash completion support requires argcomplete to be installed") from exc
+
+    try:
+        return argcomplete.shellcode([program_name], shell="bash")
+    except TypeError:
+        return argcomplete.shellcode(program_name, shell="bash")
+
+
+def cmd_install_bash_completion(args: argparse.Namespace) -> int:
+    _require_root()
+    target = Path(args.target)
+    if not target.is_absolute():
+        raise ValueError("--target must be an absolute path")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(_render_bash_completion("linux-backup"), encoding="utf-8")
+    target.chmod(0o644)
+    print(f"Installed bash completion: {target}")
+    print("Open a new shell or source your bash completion files to activate")
+    return 0
+
+
+def cmd_uninstall_bash_completion(args: argparse.Namespace) -> int:
+    _require_root()
+    target = Path(args.target)
+    if not target.is_absolute():
+        raise ValueError("--target must be an absolute path")
+
+    if not target.exists():
+        print(f"No bash completion file found at: {target}")
+        return 0
+
+    if target.is_dir():
+        raise ValueError(f"Refusing to remove directory target: {target}")
+
+    target.unlink()
+    print(f"Removed bash completion: {target}")
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     _require_root()
     if args.dry_run_precise and not args.dry_run:
@@ -645,11 +689,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     uninstall_sbin_parser.set_defaults(func=cmd_uninstall_sbin)
 
+    install_completion_parser = subparsers.add_parser(
+        "install-bash-completion",
+        help="Install bash completion script",
+    )
+    install_completion_parser.add_argument(
+        "--target",
+        default="/etc/bash_completion.d/linux-backup",
+        help="Absolute completion path (default: /etc/bash_completion.d/linux-backup)",
+    )
+    install_completion_parser.set_defaults(func=cmd_install_bash_completion)
+
+    uninstall_completion_parser = subparsers.add_parser(
+        "uninstall-bash-completion",
+        help="Remove bash completion script",
+    )
+    uninstall_completion_parser.add_argument(
+        "--target",
+        default="/etc/bash_completion.d/linux-backup",
+        help="Absolute completion path (default: /etc/bash_completion.d/linux-backup)",
+    )
+    uninstall_completion_parser.set_defaults(func=cmd_uninstall_bash_completion)
+
     return parser
 
 
 def main() -> int:
     parser = build_parser()
+    try:
+        import argcomplete  # type: ignore[import-not-found]
+    except ImportError:
+        argcomplete = None
+
+    if argcomplete is not None:
+        argcomplete.autocomplete(parser)
     args = parser.parse_args()
     configure_logging(args.verbose)
     try:

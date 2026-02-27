@@ -9,6 +9,7 @@ description = "Root-aware Linux backup utility with tar.lz4 and git snapshots"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "argcomplete>=3.5.0",
   "lz4>=4.3.3",
 ]
 

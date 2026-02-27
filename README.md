@@ -31,6 +31,8 @@ sudo linux-backup run --dry-run --dry-run-precise
 sudo linux-backup run
 sudo linux-backup install-sbin
 sudo linux-backup uninstall-sbin
+sudo linux-backup install-bash-completion
+sudo linux-backup uninstall-bash-completion
 sudo linux-backup install-systemd
 sudo linux-backup uninstall-systemd
 ```
@@ -48,6 +50,19 @@ sudo linux-backup uninstall-sbin
 ```
 
 This installs a wrapper at `/usr/local/sbin/linux-backup` pointing to your current executable.
+
+## Bash completion
+
+Install or remove a system-level bash completion file:
+
+```bash
+sudo linux-backup install-bash-completion
+sudo linux-backup uninstall-bash-completion
+```
+
+Default install path is `/etc/bash_completion.d/linux-backup`.
+
+After install, open a new shell session (or source your bash completion setup) to activate completions.
 
 ## Systemd templates
 
