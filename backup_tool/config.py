@@ -5,7 +5,6 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from pathlib import PurePosixPath
 
 
 NAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -20,8 +19,26 @@ class IncludeExclude:
 @dataclass(frozen=True)
 class BackupSettings:
     destination_dir: Path
+    tar_dir: Path
     name: str
     retain_count: int
+    backend: str
+
+
+@dataclass(frozen=True)
+class CBackupSettings:
+    binary: str
+    repo_path: Path
+    keep_snaps: int | None
+    keep_daily: int | None
+    keep_weekly: int | None
+    keep_monthly: int | None
+    keep_yearly: int | None
+    auto_pack: bool | None
+    auto_gc: bool | None
+    auto_prune: bool | None
+    verify_after: bool | None
+    strict_meta: bool | None
 
 
 @dataclass(frozen=True)
@@ -30,7 +47,7 @@ class GitSettings:
     repo_url: str
     branch: str
     max_file_size_bytes: int
-    repo_local_path: Path | None
+    repo_local_path: Path
     remote_name: str
     committer_name: str
     committer_email: str
@@ -44,9 +61,9 @@ class GitSettings:
 @dataclass(frozen=True)
 class ExtrasSettings:
     enabled: bool
-    folder: str
+    folder: Path
     commands: tuple[str, ...]
-    work_dir: Path | None
+    work_dir: Path
 
 
 @dataclass(frozen=True)
@@ -56,6 +73,7 @@ class BackupConfig:
     git_include: IncludeExclude
     git_exclude: IncludeExclude
     backup: BackupSettings
+    c_backup: CBackupSettings
     git: GitSettings
     extras: ExtrasSettings
 
@@ -77,6 +95,22 @@ def _read_paths(section: dict, key: str, field_name: str) -> tuple[Path, ...]:
     return tuple(_normalize_abs_path(item, field_name) for item in values)
 
 
+def _optional_int(raw: object, field_name: str, minimum: int) -> int | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, int) or raw < minimum:
+        raise ValueError(f"{field_name} must be an integer >= {minimum}")
+    return raw
+
+
+def _optional_bool(raw: object, field_name: str) -> bool | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be a boolean")
+    return raw
+
+
 def load_config(path: Path) -> BackupConfig:
     with path.open("rb") as handle:
         raw = tomllib.load(handle)
@@ -84,6 +118,7 @@ def load_config(path: Path) -> BackupConfig:
     include_raw = raw.get("include", {})
     exclude_raw = raw.get("exclude", {})
     backup_raw = raw.get("backup", {})
+    c_backup_raw = raw.get("c_backup", {})
     git_raw = raw.get("git", {})
     git_include_raw = raw.get("git_include", {})
     git_exclude_raw = raw.get("git_exclude", {})
@@ -95,6 +130,8 @@ def load_config(path: Path) -> BackupConfig:
         raise ValueError("[exclude] must be a table")
     if not isinstance(backup_raw, dict):
         raise ValueError("[backup] must be a table")
+    if not isinstance(c_backup_raw, dict):
+        raise ValueError("[c_backup] must be a table")
     if not isinstance(git_raw, dict):
         raise ValueError("[git] must be a table")
     if not isinstance(git_include_raw, dict):
@@ -129,6 +166,11 @@ def load_config(path: Path) -> BackupConfig:
         backup_raw.get("destination_dir", ""),
         "backup.destination_dir",
     )
+    tar_dir_raw = backup_raw.get("tar_dir")
+    tar_dir = destination / "tars"
+    if tar_dir_raw is not None:
+        tar_dir = _normalize_abs_path(tar_dir_raw, "backup.tar_dir")
+
     name = backup_raw.get("name", "")
     if not isinstance(name, str) or not name:
         raise ValueError("backup.name must be a non-empty string")
@@ -139,10 +181,51 @@ def load_config(path: Path) -> BackupConfig:
     if not isinstance(retain_count, int) or retain_count < 1:
         raise ValueError("backup.retain_count must be an integer >= 1")
 
+    backend = backup_raw.get("backend", "tar")
+    if backend not in {"tar", "c-backup"}:
+        raise ValueError("backup.backend must be one of: tar, c-backup")
+
     backup = BackupSettings(
         destination_dir=destination,
+        tar_dir=tar_dir,
         name=name,
         retain_count=retain_count,
+        backend=backend,
+    )
+
+    c_backup_binary = c_backup_raw.get("binary", "backup")
+    c_backup_repo_path_raw = c_backup_raw.get("repo_path")
+    c_backup_keep_snaps = _optional_int(c_backup_raw.get("keep_snaps"), "c_backup.keep_snaps", 1)
+    c_backup_keep_daily = _optional_int(c_backup_raw.get("keep_daily"), "c_backup.keep_daily", 0)
+    c_backup_keep_weekly = _optional_int(c_backup_raw.get("keep_weekly"), "c_backup.keep_weekly", 0)
+    c_backup_keep_monthly = _optional_int(c_backup_raw.get("keep_monthly"), "c_backup.keep_monthly", 0)
+    c_backup_keep_yearly = _optional_int(c_backup_raw.get("keep_yearly"), "c_backup.keep_yearly", 0)
+    c_backup_auto_pack = _optional_bool(c_backup_raw.get("auto_pack"), "c_backup.auto_pack")
+    c_backup_auto_gc = _optional_bool(c_backup_raw.get("auto_gc"), "c_backup.auto_gc")
+    c_backup_auto_prune = _optional_bool(c_backup_raw.get("auto_prune"), "c_backup.auto_prune")
+    c_backup_verify_after = _optional_bool(c_backup_raw.get("verify_after"), "c_backup.verify_after")
+    c_backup_strict_meta = _optional_bool(c_backup_raw.get("strict_meta"), "c_backup.strict_meta")
+
+    if not isinstance(c_backup_binary, str) or not c_backup_binary:
+        raise ValueError("c_backup.binary must be a non-empty string")
+
+    c_backup_repo_path = destination / "c-backup"
+    if c_backup_repo_path_raw is not None:
+        c_backup_repo_path = _normalize_abs_path(c_backup_repo_path_raw, "c_backup.repo_path")
+
+    c_backup = CBackupSettings(
+        binary=c_backup_binary,
+        repo_path=c_backup_repo_path,
+        keep_snaps=c_backup_keep_snaps,
+        keep_daily=c_backup_keep_daily,
+        keep_weekly=c_backup_keep_weekly,
+        keep_monthly=c_backup_keep_monthly,
+        keep_yearly=c_backup_keep_yearly,
+        auto_pack=c_backup_auto_pack,
+        auto_gc=c_backup_auto_gc,
+        auto_prune=c_backup_auto_prune,
+        verify_after=c_backup_verify_after,
+        strict_meta=c_backup_strict_meta,
     )
 
     enabled = bool(git_raw.get("enabled", False))
@@ -188,7 +271,7 @@ def load_config(path: Path) -> BackupConfig:
     if auth_type == "https_token" and not repo_url:
         raise ValueError("git.repo_url is required when git.auth_type = https_token")
 
-    repo_local_path: Path | None = None
+    repo_local_path = destination / "repo_local_path"
     if local_path_value is not None:
         repo_local_path = _normalize_abs_path(local_path_value, "git.repo_local_path")
 
@@ -209,12 +292,13 @@ def load_config(path: Path) -> BackupConfig:
     )
 
     extras_enabled = bool(extras_raw.get("enabled", False))
-    extras_folder = extras_raw.get("folder", "linux-backup-extras")
+    extras_folder_raw = extras_raw.get("folder")
     extras_commands_raw = extras_raw.get("commands", [])
     extras_work_dir_raw = extras_raw.get("work_dir")
 
-    if not isinstance(extras_folder, str) or not extras_folder:
-        raise ValueError("extras.folder must be a non-empty string")
+    extras_folder = destination / "extras" / "export"
+    if extras_folder_raw is not None:
+        extras_folder = _normalize_abs_path(extras_folder_raw, "extras.folder")
     if not isinstance(extras_commands_raw, list):
         raise ValueError("extras.commands must be a list of shell commands")
     extras_commands: list[str] = []
@@ -223,11 +307,7 @@ def load_config(path: Path) -> BackupConfig:
             raise ValueError(f"extras.commands[{index}] must be a non-empty string")
         extras_commands.append(command)
 
-    folder_path = PurePosixPath(extras_folder)
-    if folder_path.is_absolute() or ".." in folder_path.parts:
-        raise ValueError("extras.folder must be a relative path without '..'")
-
-    extras_work_dir: Path | None = None
+    extras_work_dir = destination / "extras" / "work"
     if extras_work_dir_raw is not None:
         extras_work_dir = _normalize_abs_path(extras_work_dir_raw, "extras.work_dir")
 
@@ -247,6 +327,7 @@ def load_config(path: Path) -> BackupConfig:
         git_include=git_include,
         git_exclude=git_exclude,
         backup=backup,
+        c_backup=c_backup,
         git=git,
         extras=extras,
     )

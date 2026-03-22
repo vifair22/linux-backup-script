@@ -7,6 +7,7 @@ Root-aware backup utility for Linux systems.
 - TOML config with recursive include directories and absolute include files
 - Subtractive excludes for files and directory subtrees
 - `tar.lz4` archives with preserved metadata and root-relative path mapping
+- Configurable backup backend: built-in `tar` or external `c-backup`
 - Post-success retention cleanup (`retain_count`)
 - Optional git text snapshots with one commit per backup run
 
@@ -29,6 +30,7 @@ linux-backup list-scope --scope both
 sudo linux-backup run --dry-run
 sudo linux-backup run --dry-run --dry-run-precise
 sudo linux-backup run
+sudo linux-backup run --backend c-backup
 sudo linux-backup install-sbin
 sudo linux-backup uninstall-sbin
 sudo linux-backup install-bash-completion
@@ -105,9 +107,16 @@ sudo linux-backup install-systemd --on-calendar "*-*-* 03:00:00" --wake-system -
 - Include directories are recursive and include hidden files.
 - Excludes are subtractive: excluded paths are removed from the resolved include set.
 - Archive filenames follow: `YYYYMMDDTHHMMSS-name.tar.lz4`.
+- `backup.destination_dir` is the top-level linux-backup state directory.
+- `backup.tar_dir` defaults to `<backup.destination_dir>/tars`.
+- `backup.backend` defaults to `tar`; set `backup.backend = "c-backup"` to delegate backup storage to c-backup.
+- When `backup.backend = "c-backup"`, linux-backup manages c-backup repo lifecycle (init if needed), syncs policy from config, and runs `backup run`.
+- `c_backup.repo_path` defaults to `<backup.destination_dir>/c-backup`.
+- `run --backend ...` overrides the configured backend for a single invocation.
 - Retention cleanup runs only after successful backup steps.
 - Git snapshot mode includes only git-diffable files and skips files larger than `max_file_size_bytes`.
 - `git.repo_url` is optional; if empty, git snapshots are kept in the local snapshot repo without pushing.
+- `git.repo_local_path` defaults to `<backup.destination_dir>/repo_local_path`.
 - `git.committer_name` and `git.committer_email` are applied to the local snapshot repo on every run.
 - If `git.repo_url` is set, the tool enforces `git.remote_name` URL each run and pushes with upstream tracking.
 - `git_include`/`git_exclude` are explicit; if `git_include` resolves empty, git snapshot is skipped.
@@ -118,4 +127,6 @@ sudo linux-backup install-systemd --on-calendar "*-*-* 03:00:00" --wake-system -
 - Scope resolution uses on-disk directory metadata cache between runs to avoid full rescans of unchanged trees.
 - Archive creation streams resolved paths directly (no full in-memory archive path materialization).
 - `extras.commands` runs shell commands in an isolated temp directory and captures produced files.
-- Captured extras are written into archive/git under `extras.folder/<backup.name>/...`.
+- `extras.folder` is an absolute export root and defaults to `<backup.destination_dir>/extras/export`.
+- `extras.work_dir` defaults to `<backup.destination_dir>/extras/work`.
+- Captured extras are exported to `<extras.folder>/<backup.name>/...` and automatically injected into tar, git, and c-backup runs.

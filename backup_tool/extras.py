@@ -18,17 +18,17 @@ class ExtrasCommandError(RuntimeError):
 class ExtrasResult:
     file_map: dict[Path, Path]
     command_count: int
+    persisted_dir: Path | None
 
 
 def run_extras_commands(
     extras_settings: ExtrasSettings,
     backup_name: str,
-    destination_dir: Path,
 ) -> ExtrasResult:
     if not extras_settings.enabled:
-        return ExtrasResult(file_map={}, command_count=0)
+        return ExtrasResult(file_map={}, command_count=0, persisted_dir=None)
 
-    temp_parent = extras_settings.work_dir or (destination_dir / ".extras-work")
+    temp_parent = extras_settings.work_dir
     temp_parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="linux-backup-extras-", dir=str(temp_parent)) as run_dir_raw:
@@ -58,19 +58,22 @@ def run_extras_commands(
                 if not source.is_file():
                     continue
                 rel = source.relative_to(run_dir)
-                target_rel = Path(extras_settings.folder) / backup_name / rel
-                file_map[source] = target_rel
+                file_map[source] = rel
 
-        persisted_dir = temp_parent / f"last-{backup_name}"
+        persisted_dir = extras_settings.folder / backup_name
         if persisted_dir.exists():
             shutil.rmtree(persisted_dir)
         persisted_dir.mkdir(parents=True, exist_ok=True)
 
         persisted_map: dict[Path, Path] = {}
-        for source, rel_target in file_map.items():
+        for source, rel in file_map.items():
             persisted_path = persisted_dir / source.relative_to(run_dir)
             persisted_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, persisted_path)
-            persisted_map[persisted_path] = rel_target
+            persisted_map[persisted_path] = Path(str(persisted_path).lstrip("/"))
 
-        return ExtrasResult(file_map=persisted_map, command_count=len(extras_settings.commands))
+        return ExtrasResult(
+            file_map=persisted_map,
+            command_count=len(extras_settings.commands),
+            persisted_dir=persisted_dir,
+        )

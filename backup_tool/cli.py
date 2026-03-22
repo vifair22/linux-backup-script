@@ -6,6 +6,7 @@ import logging
 import os
 import pwd
 import shlex
+import shutil
 import stat
 import sys
 import time
@@ -13,7 +14,8 @@ from datetime import datetime
 from pathlib import Path
 
 from backup_tool.archive import ArchiveEntry, create_tar_lz4
-from backup_tool.config import BackupConfig, load_config
+from backup_tool.c_backup_backend import run_c_backup
+from backup_tool.config import BackupConfig, IncludeExclude, load_config
 from backup_tool.extras import run_extras_commands
 from backup_tool.git_snapshot import estimate_git_snapshot, run_git_snapshot
 from backup_tool.lock import run_lock
@@ -61,17 +63,37 @@ files = []
 
 [extras]
 enabled = true
-folder = "linux-backup-extras"
+folder = "/var/backups/linux/extras/export"
 commands = [
   "emerge --info > emerge-info.txt",
   "qlist -Iv > installed-packages.txt",
 ]
-# work_dir = "/var/lib/linux-backup/extras"
+# Optional; defaults to <backup.destination_dir>/extras/work
+# work_dir = "/var/backups/linux/extras/work"
 
 [backup]
 destination_dir = "/var/backups/linux"
+tar_dir = "/var/backups/linux/tars"
 name = "workstation"
 retain_count = 14
+backend = "tar"
+
+[c_backup]
+binary = "backup"
+# Optional; defaults to <backup.destination_dir>/c-backup
+# repo_path = "/var/backups/linux/c-backup"
+
+# Optional policy controls; omit to keep c-backup defaults.
+# keep_snaps = 14
+# keep_daily = 0
+# keep_weekly = 0
+# keep_monthly = 0
+# keep_yearly = 0
+# auto_pack = true
+# auto_gc = true
+# auto_prune = true
+# verify_after = false
+# strict_meta = false
 
 [git]
 enabled = false
@@ -89,8 +111,8 @@ https_username = "x-access-token"
 https_token_env = "GIT_BACKUP_TOKEN"
 https_token = ""
 
-# Optional; defaults to <backup.destination_dir>/.git-snapshot-repo
-# repo_local_path = "/var/lib/linux-backup/git-snapshot"
+# Optional; defaults to <backup.destination_dir>/repo_local_path
+# repo_local_path = "/var/backups/linux/repo_local_path"
 """
 
 
@@ -362,31 +384,58 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.dry_run_precise and not args.dry_run:
         raise ValueError("--dry-run-precise can only be used with --dry-run")
     config = _load_and_validate(Path(args.config))
+    backend = args.backend or config.backup.backend
 
     destination = config.backup.destination_dir
+    tar_dir = config.backup.tar_dir
     archive_scope_cache = destination / f".scope-cache-{config.backup.name}-archive.json"
     git_scope_cache = destination / f".scope-cache-{config.backup.name}-git.json"
     if args.dry_run:
-        scope = resolve_scope(config)
-        if not scope.paths:
-            raise RuntimeError("Nothing to back up after exclude rules were applied")
+        if backend == "tar":
+            scope = resolve_scope(config)
+            if not scope.paths:
+                raise RuntimeError("Nothing to back up after exclude rules were applied")
 
-        timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-        archive_name = f"{timestamp}-{config.backup.name}.tar.lz4"
-        final_archive_path = destination / archive_name
-        existing_for_deletion = []
-        if destination.exists():
-            existing_for_deletion = select_backups_for_deletion(
-                destination,
-                config.backup.name,
-                config.backup.retain_count,
+            timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+            archive_name = f"{timestamp}-{config.backup.name}.tar.lz4"
+            final_archive_path = tar_dir / archive_name
+            existing_for_deletion = []
+            if tar_dir.exists():
+                existing_for_deletion = select_backups_for_deletion(
+                    tar_dir,
+                    config.backup.name,
+                    config.backup.retain_count,
+                )
+
+            print(f"DRY RUN: backend=tar")
+            print(f"DRY RUN: would create archive {final_archive_path}")
+            print(f"DRY RUN: resolved {len(scope.paths)} filesystem objects")
+            print(f"DRY RUN: retention would delete {len(existing_for_deletion)} archive(s)")
+            for archive in existing_for_deletion:
+                print(f"DRY RUN: would delete {archive}")
+        else:
+            binary_value = config.c_backup.binary
+            if "/" in binary_value:
+                resolved_binary = Path(binary_value)
+            else:
+                resolved_binary_raw = shutil.which(binary_value)
+                resolved_binary = Path(resolved_binary_raw) if resolved_binary_raw else None
+
+            print("DRY RUN: backend=c-backup")
+            print(f"DRY RUN: would ensure c-backup repo exists at {config.c_backup.repo_path}")
+            include_count = len(config.include.dirs) + len(config.include.files)
+            if config.extras.enabled:
+                include_count += 1
+            print(
+                "DRY RUN: would sync c-backup policy from config "
+                f"(include={include_count} "
+                f"exclude={len(config.exclude.dirs) + len(config.exclude.files)})"
             )
-
-        print(f"DRY RUN: would create archive {final_archive_path}")
-        print(f"DRY RUN: resolved {len(scope.paths)} filesystem objects")
-        print(f"DRY RUN: retention would delete {len(existing_for_deletion)} archive(s)")
-        for archive in existing_for_deletion:
-            print(f"DRY RUN: would delete {archive}")
+            print(f"DRY RUN: would run c-backup backup in repo {config.c_backup.repo_path}")
+            if resolved_binary is not None:
+                print(f"DRY RUN: c-backup binary resolved to {resolved_binary}")
+            else:
+                print(f"DRY RUN: c-backup binary not found in PATH: {binary_value}")
 
         if config.git.enabled:
             git_scope = resolve_paths(config.git_include, config.git_exclude)
@@ -423,7 +472,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "DRY RUN: git folder size estimate (upper bound before binary filter/compression) "
                     f"~ {_format_bytes(quick_size_ok_bytes)}"
                 )
-                repo_path = config.git.repo_local_path or (destination / ".git-snapshot-repo")
+                repo_path = config.git.repo_local_path
                 if repo_path.exists():
                     current_repo_bytes = 0
                     for root, _, files in os.walk(repo_path):
@@ -459,61 +508,195 @@ def cmd_run(args: argparse.Namespace) -> int:
         if config.extras.enabled:
             print(
                 "DRY RUN: extras enabled with "
-                f"{len(config.extras.commands)} command(s), output folder '{config.extras.folder}/{config.backup.name}'"
+                f"{len(config.extras.commands)} command(s), output folder '{config.extras.folder / config.backup.name}'"
             )
         return 0
 
     destination.mkdir(parents=True, exist_ok=True)
+    tar_dir.mkdir(parents=True, exist_ok=True)
     run_start = time.perf_counter()
 
     with run_lock(destination / f".{config.backup.name}.lock"):
-        resolve_duration = 0.0
-        extras_duration = 0.0
-        archive_duration = 0.0
-        git_duration = 0.0
-        retention_duration = 0.0
-
-        t0 = time.perf_counter()
-        archive_paths_iter = iter_resolved_paths(config.include, config.exclude, cache_file=archive_scope_cache)
-        try:
-            first_archive_path = next(archive_paths_iter)
-        except StopIteration:
-            raise RuntimeError("Nothing to back up after exclude rules were applied")
-        archive_paths_for_archive = itertools.chain((first_archive_path,), archive_paths_iter)
-
-        git_scope = resolve_paths(config.git_include, config.git_exclude, cache_file=git_scope_cache) if config.git.enabled else None
-        t1 = time.perf_counter()
-        resolve_duration = t1 - t0
-        LOGGER.info("Phase timing: resolve_scope %.2fs", resolve_duration)
-
         timestamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-        archive_name = f"{timestamp}-{config.backup.name}.tar.lz4"
-        temp_archive_path = destination / f".{archive_name}.tmp"
-        final_archive_path = destination / archive_name
 
-        t2_start = time.perf_counter()
-        extras_result = run_extras_commands(
-            extras_settings=config.extras,
-            backup_name=config.backup.name,
-            destination_dir=destination,
-        )
-        t2_end = time.perf_counter()
-        if config.extras.enabled:
-            extras_duration = t2_end - t2_start
-            LOGGER.info("Phase timing: extras %.2fs", extras_duration)
-        extra_entries = tuple(
-            ArchiveEntry(source_path=source, arcname=str(target_rel))
-            for source, target_rel in extras_result.file_map.items()
-        )
+        if backend == "tar":
+            resolve_duration = 0.0
+            extras_duration = 0.0
+            archive_duration = 0.0
+            git_duration = 0.0
+            retention_duration = 0.0
 
-        LOGGER.info("Creating archive %s", final_archive_path)
-        try:
+            t0 = time.perf_counter()
+            archive_paths_iter = iter_resolved_paths(config.include, config.exclude, cache_file=archive_scope_cache)
+            try:
+                first_archive_path = next(archive_paths_iter)
+            except StopIteration:
+                raise RuntimeError("Nothing to back up after exclude rules were applied")
+            archive_paths_for_archive = itertools.chain((first_archive_path,), archive_paths_iter)
+
+            git_scope = resolve_paths(config.git_include, config.git_exclude, cache_file=git_scope_cache) if config.git.enabled else None
+            t1 = time.perf_counter()
+            resolve_duration = t1 - t0
+            LOGGER.info("Phase timing: resolve_scope %.2fs", resolve_duration)
+
+            archive_name = f"{timestamp}-{config.backup.name}.tar.lz4"
+            temp_archive_path = tar_dir / f".{archive_name}.tmp"
+            final_archive_path = tar_dir / archive_name
+
+            t2_start = time.perf_counter()
+            extras_result = run_extras_commands(
+                extras_settings=config.extras,
+                backup_name=config.backup.name,
+            )
+            t2_end = time.perf_counter()
+            if config.extras.enabled:
+                extras_duration = t2_end - t2_start
+                LOGGER.info("Phase timing: extras %.2fs", extras_duration)
+            extra_entries = tuple(
+                ArchiveEntry(source_path=source, arcname=str(target_rel))
+                for source, target_rel in extras_result.file_map.items()
+            )
+
+            LOGGER.info("Creating archive %s", final_archive_path)
+            try:
+                t3_start = time.perf_counter()
+                archive_result = create_tar_lz4(archive_paths_for_archive, temp_archive_path, extra_entries=extra_entries)
+                temp_archive_path.replace(final_archive_path)
+                t3_end = time.perf_counter()
+                archive_duration = t3_end - t3_start
+                LOGGER.info("Phase timing: archive %.2fs", archive_duration)
+
+                t4_start = time.perf_counter()
+                if config.git.enabled and git_scope is not None and not git_scope.paths:
+                    LOGGER.info("Git snapshot skipped: git_include resolved empty (explicit git scope required)")
+                    git_result = None
+                else:
+                    git_result = run_git_snapshot(
+                        git_settings=config.git,
+                        candidate_paths=git_scope.paths if git_scope is not None else (),
+                        timestamp=timestamp,
+                        backup_name=config.backup.name,
+                        default_repo_path_parent=destination,
+                        extra_files=extras_result.file_map,
+                    )
+                t4_end = time.perf_counter()
+                if config.git.enabled:
+                    git_duration = t4_end - t4_start
+                    LOGGER.info("Phase timing: git_snapshot %.2fs", git_duration)
+
+                t5_start = time.perf_counter()
+                deleted = prune_backups(
+                    destination_dir=tar_dir,
+                    backup_name=config.backup.name,
+                    retain_count=config.backup.retain_count,
+                )
+                t5_end = time.perf_counter()
+                retention_duration = t5_end - t5_start
+                LOGGER.info("Phase timing: retention %.2fs", retention_duration)
+            except Exception:
+                if temp_archive_path.exists():
+                    temp_archive_path.unlink()
+                raise
+
+            LOGGER.info(
+                "Archive complete: archived=%d skipped_socket=%d skipped_fifo=%d skipped_error=%d",
+                archive_result.archived_count,
+                archive_result.skipped_socket_count,
+                archive_result.skipped_fifo_count,
+                archive_result.skipped_error_count,
+            )
+            if config.extras.enabled:
+                LOGGER.info(
+                    "Extras captured: commands=%d files=%d export_dir=%s",
+                    extras_result.command_count,
+                    len(extras_result.file_map),
+                    extras_result.persisted_dir,
+                )
+            if config.git.enabled and git_result is not None:
+                LOGGER.info(
+                    "Git snapshot: considered=%d included=%d skipped_large=%d skipped_binary=%d committed=%s pushed=%s",
+                    git_result.considered_files,
+                    git_result.included_files,
+                    git_result.skipped_large_files,
+                    git_result.skipped_binary_files,
+                    git_result.committed,
+                    git_result.pushed,
+                )
+            LOGGER.info("Retention cleanup removed %d archive(s)", len(deleted))
+            total_duration = time.perf_counter() - run_start
+            phase_durations = [
+                ("resolve", resolve_duration),
+                ("extras", extras_duration),
+                ("archive", archive_duration),
+                ("git", git_duration),
+                ("retention", retention_duration),
+            ]
+            LOGGER.info(_format_timing_rollup(total_duration, phase_durations))
+
+            archives_total_bytes = _archives_size_bytes(tar_dir, config.backup.name)
+            LOGGER.info(
+                "Storage summary: archives=%s in %s",
+                _format_bytes(archives_total_bytes),
+                tar_dir,
+            )
+            if config.git.enabled:
+                repo_path = config.git.repo_local_path
+                git_repo_total_bytes = _directory_size_bytes(repo_path)
+                LOGGER.info(
+                    "Storage summary: git_repo=%s at %s",
+                    _format_bytes(git_repo_total_bytes),
+                    repo_path,
+                )
+
+            print(final_archive_path)
+        else:
+            resolve_duration = 0.0
+            extras_duration = 0.0
+            c_backup_duration = 0.0
+            git_duration = 0.0
+
+            t0 = time.perf_counter()
+            git_scope = resolve_paths(config.git_include, config.git_exclude, cache_file=git_scope_cache) if config.git.enabled else None
+            t1 = time.perf_counter()
+            resolve_duration = t1 - t0
+            LOGGER.info("Phase timing: resolve_scope %.2fs", resolve_duration)
+
+            t2_start = time.perf_counter()
+            extras_result = run_extras_commands(
+                extras_settings=config.extras,
+                backup_name=config.backup.name,
+            )
+            t2_end = time.perf_counter()
+            if config.extras.enabled:
+                extras_duration = t2_end - t2_start
+                LOGGER.info("Phase timing: extras %.2fs", extras_duration)
+
+            c_backup_include_dirs = config.include.dirs
+            if extras_result.persisted_dir is not None:
+                c_backup_include_dirs = c_backup_include_dirs + (extras_result.persisted_dir,)
+            c_backup_include = IncludeExclude(dirs=c_backup_include_dirs, files=config.include.files)
+
             t3_start = time.perf_counter()
-            archive_result = create_tar_lz4(archive_paths_for_archive, temp_archive_path, extra_entries=extra_entries)
-            temp_archive_path.replace(final_archive_path)
+            c_backup_result = run_c_backup(
+                settings=config.c_backup,
+                include=c_backup_include,
+                exclude=config.exclude,
+            )
             t3_end = time.perf_counter()
-            archive_duration = t3_end - t3_start
-            LOGGER.info("Phase timing: archive %.2fs", archive_duration)
+            c_backup_duration = t3_end - t3_start
+            LOGGER.info("Phase timing: c-backup %.2fs", c_backup_duration)
+            LOGGER.info(
+                "c-backup run complete: repo=%s initialized_repo=%s",
+                c_backup_result.repo_path,
+                c_backup_result.initialized_repo,
+            )
+            if config.extras.enabled:
+                LOGGER.info(
+                    "Extras captured: commands=%d files=%d persisted_dir=%s",
+                    extras_result.command_count,
+                    len(extras_result.file_map),
+                    extras_result.persisted_dir,
+                )
 
             t4_start = time.perf_counter()
             if config.git.enabled and git_scope is not None and not git_scope.paths:
@@ -532,73 +715,43 @@ def cmd_run(args: argparse.Namespace) -> int:
             if config.git.enabled:
                 git_duration = t4_end - t4_start
                 LOGGER.info("Phase timing: git_snapshot %.2fs", git_duration)
+            if config.git.enabled and git_result is not None:
+                LOGGER.info(
+                    "Git snapshot: considered=%d included=%d skipped_large=%d skipped_binary=%d committed=%s pushed=%s",
+                    git_result.considered_files,
+                    git_result.included_files,
+                    git_result.skipped_large_files,
+                    git_result.skipped_binary_files,
+                    git_result.committed,
+                    git_result.pushed,
+                )
 
-            t5_start = time.perf_counter()
-            deleted = prune_backups(
-                destination_dir=destination,
-                backup_name=config.backup.name,
-                retain_count=config.backup.retain_count,
-            )
-            t5_end = time.perf_counter()
-            retention_duration = t5_end - t5_start
-            LOGGER.info("Phase timing: retention %.2fs", retention_duration)
-        except Exception:
-            if temp_archive_path.exists():
-                temp_archive_path.unlink()
-            raise
+            total_duration = time.perf_counter() - run_start
+            phase_durations = [
+                ("resolve", resolve_duration),
+                ("extras", extras_duration),
+                ("c-backup", c_backup_duration),
+                ("git", git_duration),
+            ]
+            LOGGER.info(_format_timing_rollup(total_duration, phase_durations))
 
-        LOGGER.info(
-            "Archive complete: archived=%d skipped_socket=%d skipped_fifo=%d skipped_error=%d",
-            archive_result.archived_count,
-            archive_result.skipped_socket_count,
-            archive_result.skipped_fifo_count,
-            archive_result.skipped_error_count,
-        )
-        if config.extras.enabled:
+            c_backup_repo_total_bytes = _directory_size_bytes(c_backup_result.repo_path)
             LOGGER.info(
-                "Extras captured: commands=%d files=%d folder=%s/%s",
-                extras_result.command_count,
-                len(extras_result.file_map),
-                config.extras.folder,
-                config.backup.name,
+                "Storage summary: c_backup_repo=%s at %s",
+                _format_bytes(c_backup_repo_total_bytes),
+                c_backup_result.repo_path,
             )
-        if config.git.enabled and git_result is not None:
-            LOGGER.info(
-                "Git snapshot: considered=%d included=%d skipped_large=%d skipped_binary=%d committed=%s pushed=%s",
-                git_result.considered_files,
-                git_result.included_files,
-                git_result.skipped_large_files,
-                git_result.skipped_binary_files,
-                git_result.committed,
-                git_result.pushed,
-            )
-        LOGGER.info("Retention cleanup removed %d archive(s)", len(deleted))
-        total_duration = time.perf_counter() - run_start
-        phase_durations = [
-            ("resolve", resolve_duration),
-            ("extras", extras_duration),
-            ("archive", archive_duration),
-            ("git", git_duration),
-            ("retention", retention_duration),
-        ]
-        LOGGER.info(_format_timing_rollup(total_duration, phase_durations))
+            if config.git.enabled:
+                repo_path = config.git.repo_local_path
+                git_repo_total_bytes = _directory_size_bytes(repo_path)
+                LOGGER.info(
+                    "Storage summary: git_repo=%s at %s",
+                    _format_bytes(git_repo_total_bytes),
+                    repo_path,
+                )
 
-        archives_total_bytes = _archives_size_bytes(destination, config.backup.name)
-        LOGGER.info(
-            "Storage summary: archives=%s in %s",
-            _format_bytes(archives_total_bytes),
-            destination,
-        )
-        if config.git.enabled:
-            repo_path = config.git.repo_local_path or (destination / ".git-snapshot-repo")
-            git_repo_total_bytes = _directory_size_bytes(repo_path)
-            LOGGER.info(
-                "Storage summary: git_repo=%s at %s",
-                _format_bytes(git_repo_total_bytes),
-                repo_path,
-            )
+            print(c_backup_result.repo_path)
 
-    print(final_archive_path)
     return 0
 
 
@@ -618,6 +771,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run-precise",
         action="store_true",
         help="With --dry-run, perform full text/binary filtering for accurate git size estimate",
+    )
+    run_parser.add_argument(
+        "--backend",
+        choices=["tar", "c-backup"],
+        help="Override configured backup backend for this run",
     )
     run_parser.set_defaults(func=cmd_run)
 

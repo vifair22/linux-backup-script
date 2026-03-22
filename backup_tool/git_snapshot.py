@@ -404,7 +404,7 @@ def run_git_snapshot(
     if not git_settings.enabled:
         return GitSnapshotResult(0, 0, 0, 0, False, False, None)
 
-    repo_path = git_settings.repo_local_path or (default_repo_path_parent / ".git-snapshot-repo")
+    repo_path = git_settings.repo_local_path
     repo_path, git_env, git_configs = _ensure_repo(git_settings, repo_path)
 
     desired, plan = _select_diffable_files(candidate_paths, git_settings.max_file_size_bytes)
