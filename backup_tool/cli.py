@@ -217,6 +217,16 @@ def _warn_if_insecure_config(config_path: Path) -> None:
     LOGGER.warning("Recommended fix: chown %s '%s' && chmod 600 '%s'", expected_user, config_path, config_path)
 
 
+def cmd_edit_config(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    if not config_path.exists():
+        _create_template_config(config_path)
+        print(f"Created template config at {config_path}")
+    editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "nano"
+    os.execvp(editor, [editor, str(config_path)])
+    return 0  # unreachable
+
+
 def cmd_validate_config(args: argparse.Namespace) -> int:
     _load_and_validate(Path(args.config))
     print("Config is valid")
@@ -778,6 +788,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override configured backup backend for this run",
     )
     run_parser.set_defaults(func=cmd_run)
+
+    edit_config_parser = subparsers.add_parser("edit-config", help="Open config in $EDITOR")
+    edit_config_parser.add_argument(
+        "--config",
+        default=str(DEFAULT_CONFIG_PATH),
+        help=f"Path to TOML config (default: {DEFAULT_CONFIG_PATH})",
+    )
+    edit_config_parser.set_defaults(func=cmd_edit_config)
 
     validate_parser = subparsers.add_parser("validate-config", help="Validate config")
     validate_parser.add_argument(
